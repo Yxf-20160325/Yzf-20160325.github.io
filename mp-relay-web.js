@@ -104,6 +104,8 @@
       safe(function () {
         if (!d || (joinedRoom && d.roomId !== joinedRoom)) return;
         var m = mp(); if (!m || !m.players) return;
+        // 服务器会把 player-left 广播给所有人（含离开者自己），不要删掉本地自己
+        if (d.playerId === joinedPid || (m.currentPlayerId && d.playerId === m.currentPlayerId)) return;
         delete m.players[d.playerId];
         safe(function () { if (typeof drawMultiplayerMaze === 'function') drawMultiplayerMaze(); });
         safe(function () { if (typeof updatePlayerList === 'function') updatePlayerList(); });
@@ -206,17 +208,17 @@
     if (typeof orig === 'function') {
       window.sendChatMessage = function () {
         var args = arguments;
+        // 必须在调用原函数之前读取：原函数发送后会清空输入框
+        var inp = document.getElementById('chatInput');
+        var inp2 = document.getElementById('chatInputModal');
+        var text = (inp && inp.value.trim()) || (inp2 && inp2.value.trim()) || (args && args[0]) || '';
         var r = orig.apply(this, args);
         safe(function () {
-          if (!joinedRoom) return;
-          var inp = document.getElementById('chatInput');
-          var text = inp && inp.value ? inp.value.trim() : (args && args[0] || '');
-          if (text) {
-            emit('chat', {
-              roomId: joinedRoom, text: text,
-              messageId: 'w_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)
-            });
-          }
+          if (!joinedRoom || !text) return;
+          emit('chat', {
+            roomId: joinedRoom, text: text,
+            messageId: 'w_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)
+          });
         });
         return r;
       };
