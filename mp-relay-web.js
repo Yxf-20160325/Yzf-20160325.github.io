@@ -23,10 +23,12 @@
     try { return (typeof notificationSocket !== 'undefined' && notificationSocket) || null; }
     catch (e) { return null; }
   }
-  function emit(ev, data) {
+  function emit(ev, data, cb) {
     safe(function () {
       var s = socket();
-      if (s && s.connected) s.emit('mp2-' + ev, data);
+      if (!s || !s.connected) return;
+      if (typeof cb === 'function') s.emit('mp2-' + ev, data, cb);
+      else s.emit('mp2-' + ev, data);
     });
   }
 
