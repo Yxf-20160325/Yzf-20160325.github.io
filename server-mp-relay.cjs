@@ -18,6 +18,32 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
         if (!set) return;
         for (const ws of set) if (ws !== exceptWs) mpRelaySend(ws, msg);
     }
+
+    // ===== 跨端桥接：socket.io(网页) <-> 原生 ws(小游戏) =====
+    // 网页通知 socket 未加入房间通道，统一 io.emit + 客户端按 roomId 过滤（与 admin 事件同策略）。
+    function mp2Emit(ev, data) {
+        try { io.emit('mp2-' + ev, Object.assign({ roomId: data && data.roomId ? String(data.roomId) : null }, data || {})); } catch (e) {}
+    }
+    function mp2Snapshot(room) {
+        const snap = mpRelaySnapshot(room);
+        const meta = room.mazeMeta || {};
+        return {
+            roomId: room.id, players: snap.players,
+            maze: room.maze || null,
+            start: meta.start || { x: 1, y: 1 },
+            exit: meta.exit || null,
+            teleporters: meta.teleporters || []
+        };
+    }
+    // 找到指定 socket 所在的房间（按 socketId 反查）
+    function mp2RoomForSocket(socketId) {
+        for (const room of rooms.values()) {
+            for (const p of room.players.values()) {
+                if (p.webSocketId === socketId) return { room, player: p };
+            }
+        }
+        return null;
+    }
     function mpRelaySnapshot(room) {
         return {
             roomId: room.id,
@@ -49,6 +75,64 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
         });
     }
 
+    // ===== 网页端 socket.io 客户端事件（mp2-*）=====
+    io.on('connection', (socket) => {
+        let mp2Self = null; // { roomId, playerId }
+
+        // 网页玩家加入 relay 房间（复用 REST /api/create-room 建的房间）
+        socket.on('mp2-join', (data, cb) => {
+            try {
+                const roomId = String((data && data.roomId) || '').trim();
+                const p = (data && data.player) || {};
+                const room = rooms.get(roomId);
+                if (!room) { if (cb) cb({ success:false, message:'房间不存在' }); return; }
+                const playerId = String(p.id || ('web_' + Date.now() + '_' + Math.random().toString(36).slice(2,6))).slice(0,64);
+                const player = {
+                    id: playerId, name: String(p.name || '网页玩家').slice(0,20),
+                    color: String(p.color || getRandomColor()).slice(0,32),
+                    clientId: String(p.clientId || '').slice(0,64),
+                    webSocketId: socket.id, socketId: socket.id,
+                    isHost: !!p.isHost, x: (p.x != null ? Number(p.x) : null),
+                    y: (p.y != null ? Number(p.y) : null), reachedExit: false, joinedAt: Date.now()
+                };
+                room.players.set(playerId, player);
+                room.lastActivity = Date.now();
+                mp2Self = { roomId, playerId };
+                // 给网页自己发当前快照（含迷宫与所有小游戏玩家）
+                mp2Emit('room-state', Object.assign({ to: socket.id }, mp2Snapshot(room)));
+                // 同步给小游戏玩家
+                mpRelayBroadcast(roomId, { t: 'player-joined', player: {
+                    id: playerId, name: player.name, color: player.color, isHost: player.isHost,
+                    x: player.x, y: player.y, clientId: player.clientId }, snapshot: mpRelaySnapshot(room) });
+                // 同步给其他网页玩家
+                mp2Emit('player-joined', { roomId, player: {
+                    id: playerId, name: player.name, color: player.color, isHost: player.isHost, x: player.x, y: player.y } });
+                broadcastRoomList();
+                if (cb) cb({ success:true, playerId });
+            } catch (e) { if (cb) cb({ success:false, message:e.message }); }
+        });
+
+        function relayMove(roomId, playerId, x, y, teleport) {
+            const room = rooms.get(roomId);
+            if (!room) return;
+            const p = room.players.get(playerId);
+            if (!p) return;
+            p.x = x; p.y = y; room.lastActivity = Date.now();
+            mpRelayBroadcast(roomId, { t: teleport ? 'player-teleport' : 'player-move', playerId, x, y });
+            mp2Emit('player-move', { roomId, playerId, x, y });
+        }
+
+        socket.on('mp2-move', (d) => { try { if (mp2Self) relayMove(mp2Self.roomId, mp2Self.playerId, Number(d.x), Number(d.y), false); } catch(e){} });
+        socket.on('mp2-teleport', (d) => { try { if (mp2Self) relayMove(mp2Self.roomId, mp2Self.playerId, Number(d.x), Number(d.y), true); } catch(e){} });
+        socket.on('mp2-exit', () => { try { if (!mp2Self) return; const room=rooms.get(mp2Self.roomId); const p=room&&room.players.get(mp2Self.playerId); if(p){p.reachedExit=true;} mpRelayBroadcast(mp2Self.roomId, {t:'player-reached-exit',playerId:mp2Self.playerId}); mp2Emit('reached-exit',{roomId:mp2Self.roomId,playerId:mp2Self.playerId}); } catch(e){} });
+        socket.on('mp2-chat', (d) => { try { if (!mp2Self) return; const text=String((d&&d.text)||'').slice(0,500); if(!text.trim())return; const rid=String((d&&d.messageId)||('web_'+Date.now())); const name=(rooms.get(mp2Self.roomId)||{}).hostName||'网页玩家'; const payload={t:'chat',messageId:rid,from:mp2Self.playerId,sender:name,text}; mpRelayBroadcast(mp2Self.roomId,payload); mp2Emit('chat',{roomId:mp2Self.roomId,messageId:rid,sender:name,text}); } catch(e){} });
+        socket.on('mp2-maze', (d) => { try { if (!mp2Self) return; const room=rooms.get(mp2Self.roomId); if(!room)return; const maze=(d&&d.maze); if(!Array.isArray(maze)||!maze.length)return; room.maze=maze; room.mazeMeta={ start:(d&&d.start)||{x:1,y:1}, exit:(d&&d.exit)||null, teleporters:(d&&d.teleporters)||[] }; const payload={t:'maze-updated',maze,start:room.mazeMeta.start,exit:room.mazeMeta.exit,teleporters:room.mazeMeta.teleporters}; mpRelayBroadcast(mp2Self.roomId,payload); mp2Emit('maze-updated',{roomId:mp2Self.roomId,maze,start:room.mazeMeta.start,exit:room.mazeMeta.exit,teleporters:room.mazeMeta.teleporters}); } catch(e){} });
+
+        socket.on('mp2-leave', () => { try { if(!mp2Self)return; const room=rooms.get(mp2Self.roomId); if(room)room.players.delete(mp2Self.playerId); mpRelayBroadcast(mp2Self.roomId,{t:'player-left',playerId:mp2Self.playerId}); mp2Emit('player-left',{roomId:mp2Self.roomId,playerId:mp2Self.playerId}); broadcastRoomList(); mp2Self=null; } catch(e){} });
+        socket.on('disconnect', () => { try { if(mp2Self){ const room=rooms.get(mp2Self.roomId); if(room){const p=room.players.get(mp2Self.playerId); if(p&&p.webSocketId===socket.id)room.players.delete(mp2Self.playerId);} mpRelayBroadcast(mp2Self.roomId,{t:'player-left',playerId:mp2Self.playerId}); mp2Emit('player-left',{roomId:mp2Self.roomId,playerId:mp2Self.playerId}); broadcastRoomList(); } } catch(e){} });
+    });
+
+
     function mpRelayLeave(ws) {
         const c = mpRelayClients.get(ws);
         if (!c || !c.roomId) return;
@@ -61,6 +145,7 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
         room.lastActivity = Date.now();
         io.to(room.id).emit('player-left', { playerId: c.playerId, playerName: c.name });
         mpRelayBroadcast(room.id, { t: 'player-left', playerId: c.playerId, name: c.name });
+        mp2Emit('player-left', { roomId: room.id, playerId: c.playerId });
         if (c.isHost && room.players.size > 0) {
             const newHost = room.players.values().next().value;
             newHost.isHost = true;
@@ -141,6 +226,7 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
             onlinePlayers.set(c.clientId, { id: c.clientId, name: c.name, color, socketId: 'mp', roomId, joinedAt: Date.now() });
             broadcastRoomList();
             reply(Object.assign({ t: 'joined', playerId, color, isHost: true, inviteCode: room.inviteCode }, mpRelaySnapshot(room)));
+            mp2Emit('player-joined', { roomId, player: { id: playerId, name: c.name, color, isHost: true, x: null, y: null } });
             console.log(`[MP-RELAY] 玩家 ${c.name} 创建房间 ${roomId}`);
             return;
         }
@@ -171,6 +257,7 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
             io.to(roomId).emit('player-joined', { player: p, players: Array.from(room.players.values()) });
             broadcastRoomList();
             reply(Object.assign({ t: 'joined', playerId, color, isHost: false, inviteCode: room.inviteCode }, snap));
+            mp2Emit('player-joined', { roomId, player: { id: playerId, name: c.name, color, isHost: false, x: null, y: null } });
             console.log(`[MP-RELAY] 玩家 ${c.name} 加入房间 ${roomId}`);
             return;
         }
@@ -190,6 +277,8 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
                 room.maze = maze;
                 mpRelayBroadcast(c.roomId, { t: 'maze-updated', maze }, ws);
                 io.to(c.roomId).emit('maze-updated', { maze });
+                room.mazeMeta = { start: m.start || { x: 1, y: 1 }, exit: m.exit || null, teleporters: m.teleporters || [] };
+                mp2Emit('maze-updated', { roomId: c.roomId, maze, start: room.mazeMeta.start, exit: room.mazeMeta.exit, teleporters: room.mazeMeta.teleporters });
                 break;
             }
             case 'start': {
@@ -208,6 +297,17 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
                 p.x = x; p.y = y;
                 mpRelayBroadcast(c.roomId, { t: 'player-move', playerId: c.playerId, x, y }, ws);
                 io.to(c.roomId).emit('mp-player-move', { roomId: c.roomId, playerId: c.playerId, x, y });
+                mp2Emit('player-move', { roomId: c.roomId, playerId: c.playerId, x, y });
+                break;
+            }
+            case 'teleport': {
+                const p = room.players.get(c.playerId);
+                if (!p) return;
+                const x = Number(m.x), y = Number(m.y);
+                if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+                p.x = x; p.y = y;
+                mpRelayBroadcast(c.roomId, { t: 'player-teleport', playerId: c.playerId, x, y }, ws);
+                mp2Emit('player-move', { roomId: c.roomId, playerId: c.playerId, x, y });
                 break;
             }
             case 'exit': {
@@ -215,6 +315,7 @@ module.exports = function mountMpRelay({ app, server, io, rooms, roomChats, play
                 if (!p) return;
                 p.reachedExit = true;
                 mpRelayBroadcast(c.roomId, { t: 'player-reached-exit', playerId: c.playerId }, ws);
+                mp2Emit('reached-exit', { roomId: c.roomId, playerId: c.playerId });
                 break;
             }
             case 'chat': {
